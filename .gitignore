@@ -1,0 +1,35 @@
+# Rust build outputs & staged distribution / installer binaries
+target/
+rigcore-rs/target/
+rigcore-rs/dist/
+
+# Compiled binaries, native libraries, drivers, and firmware blobs
+*.exe
+*.dll
+*.sys
+*.bin
+*.cat
+*.cpio
+*.itb
+*.fatfs
+*.pdb
+*.lib
+*.exp
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+
+# Editor / IDE / OS files
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Python caches (if any local scripts are used)
+__pycache__/
+*.pyc
