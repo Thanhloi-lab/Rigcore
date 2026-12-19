@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{LedDeviceInfo, LedDeviceRole};
 
+pub const MAX_CUSTOM_PRESETS: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LedColor {
     pub r: u8,
@@ -153,6 +155,8 @@ pub struct LedControlConfig {
     pub global_mode: LedEffectMode,
     #[serde(default)]
     pub devices: Vec<LedDeviceConfig>,
+    #[serde(default)]
+    pub custom_presets: Vec<LedColor>,
 }
 
 impl Default for LedControlConfig {
@@ -167,6 +171,7 @@ impl Default for LedControlConfig {
             global_brightness: 100,
             global_mode: LedEffectMode::Static,
             devices: Vec::new(),
+            custom_presets: Vec::new(),
         }
     }
 }
@@ -210,6 +215,27 @@ impl LedControlConfig {
         } else {
             self.devices.push(cfg);
         }
+    }
+
+    /// Save a custom preset color (deduplicated, capped at `MAX_CUSTOM_PRESETS`).
+    /// Returns `true` if the preset list changed.
+    pub fn add_custom_preset(&mut self, color: LedColor) -> bool {
+        if self.custom_presets.contains(&color) {
+            return false;
+        }
+        if self.custom_presets.len() >= MAX_CUSTOM_PRESETS {
+            let excess = self.custom_presets.len() - MAX_CUSTOM_PRESETS + 1;
+            self.custom_presets.drain(0..excess);
+        }
+        self.custom_presets.push(color);
+        true
+    }
+
+    /// Remove a saved custom preset color. Returns `true` if at least one entry was removed.
+    pub fn remove_custom_preset(&mut self, color: LedColor) -> bool {
+        let before = self.custom_presets.len();
+        self.custom_presets.retain(|&c| c != color);
+        self.custom_presets.len() != before
     }
 }
 
@@ -310,5 +336,44 @@ mod tests {
         assert_eq!(json, r#"{"kind":"static"}"#);
         let parsed: LedEffectMode = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, LedEffectMode::Static);
+    }
+
+    #[test]
+    fn custom_presets_serde_default_dedup_cap_and_remove() {
+        // Legacy JSON without `custom_presets` deserializes to empty Vec.
+        let legacy = r#"{"enabled":true}"#;
+        let parsed: LedControlConfig = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.enabled);
+        assert!(parsed.custom_presets.is_empty());
+
+        let mut cfg = LedControlConfig::default();
+        let c1 = LedColor::new(230, 90, 0);
+        let c2 = LedColor::new(10, 200, 150);
+        assert!(cfg.add_custom_preset(c1));
+        assert!(!cfg.add_custom_preset(c1), "duplicate must be ignored");
+        assert!(cfg.add_custom_preset(c2));
+        assert_eq!(cfg.custom_presets, vec![c1, c2]);
+
+        // Round-trip through JSON.
+        let json = serde_json::to_string(&cfg).unwrap();
+        let reloaded: LedControlConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.custom_presets, vec![c1, c2]);
+
+        // Cap at MAX_CUSTOM_PRESETS by evicting oldest entries.
+        for i in 2..=MAX_CUSTOM_PRESETS + 2 {
+            assert!(cfg.add_custom_preset(LedColor::new(i as u8, 50, 100)));
+        }
+        assert_eq!(cfg.custom_presets.len(), MAX_CUSTOM_PRESETS);
+        assert!(!cfg.custom_presets.contains(&c1));
+        assert!(!cfg.custom_presets.contains(&c2));
+        assert!(cfg
+            .custom_presets
+            .contains(&LedColor::new((MAX_CUSTOM_PRESETS + 2) as u8, 50, 100)));
+
+        // Remove existing and missing entries.
+        let target = cfg.custom_presets[0];
+        assert!(cfg.remove_custom_preset(target));
+        assert!(!cfg.remove_custom_preset(target));
+        assert_eq!(cfg.custom_presets.len(), MAX_CUSTOM_PRESETS - 1);
     }
 }

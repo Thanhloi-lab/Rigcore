@@ -24,7 +24,17 @@ use self::colorful_hid::ColorfulMboardBackend;
 use self::ene_dram::{probe_ene_dram, EneDramBackend};
 use self::smbus_pawnio::{PawnIoSmbusTransport, SmbusTransport};
 
-const WAKE_SETTLE_DELAY: Duration = Duration::from_millis(1500);
+const STARTUP_SETTLE_DELAY: Duration = Duration::from_secs(2);
+const WAKE_SETTLE_DELAY: Duration = Duration::from_millis(2500);
+const RETRY_BACKOFF_DELAYS: &[Duration] = &[
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+    Duration::from_secs(5),
+];
+const MAX_RETRY_ATTEMPTS: u32 = 1 + RETRY_BACKOFF_DELAYS.len() as u32;
+const POST_SETTLE_REAPPLY_DELAY: Duration = Duration::from_secs(3);
 const CONFLICT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
@@ -189,6 +199,52 @@ struct ProbeOutcome {
     smbus_available: bool,
     smbus_error: Option<String>,
     hid_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ProbeRetryState {
+    reason: &'static str,
+    attempt: u32,
+    apply: bool,
+    next_at: Instant,
+}
+
+fn collect_missing_configured_devices<'a>(
+    configured: &'a [LedDeviceConfig],
+    detected_ids: &[&str],
+) -> Vec<&'a str> {
+    configured
+        .iter()
+        .filter(|d| !detected_ids.contains(&d.id.as_str()))
+        .map(|d| d.id.as_str())
+        .collect()
+}
+
+fn retry_delay_for_attempt(attempt: u32) -> Option<Duration> {
+    let idx = attempt.checked_sub(1)? as usize;
+    RETRY_BACKOFF_DELAYS.get(idx).copied()
+}
+
+fn needs_probe_retry(
+    attempt: u32,
+    max_attempts: u32,
+    detected_ids: &[&str],
+    configured: &[LedDeviceConfig],
+    hid_error: Option<&str>,
+    smbus_error: Option<&str>,
+    apply_error: Option<&str>,
+) -> bool {
+    if attempt >= max_attempts {
+        return false;
+    }
+    if hid_error.is_some()
+        || smbus_error.is_some()
+        || apply_error.is_some()
+        || detected_ids.is_empty()
+    {
+        return true;
+    }
+    !collect_missing_configured_devices(configured, detected_ids).is_empty()
 }
 
 fn format_conflict_warning(conflicts: &[String]) -> Option<String> {
@@ -372,6 +428,8 @@ fn run_led_worker(
     let mut last_conflict_poll = Instant::now() - CONFLICT_POLL_INTERVAL;
     let mut last_conflict_logged: Option<String> = None;
     let mut startup_handled = false;
+    let mut retry_state: Option<ProbeRetryState> = None;
+    let mut post_settle_reapply_at: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if last_conflict_poll.elapsed() >= CONFLICT_POLL_INTERVAL {
@@ -387,17 +445,37 @@ fn run_led_worker(
             handle.status.write().conflict_warning = warning;
         }
 
-        let cfg = config.read().led_control.clone();
+        let (cfg, coolmoon_argb_sync) = {
+            let guard = config.read();
+            (
+                guard.led_control.clone(),
+                guard.coolmoon_hub.enabled && guard.coolmoon_hub.sync_light_mb,
+            )
+        };
         let mut need_probe = handle.probe_requested.swap(false, Ordering::SeqCst);
         let cfg_dirty = handle.config_dirty.swap(false, Ordering::SeqCst);
         let apply_req = handle.apply_requested.swap(false, Ordering::SeqCst);
         let mut need_apply = false;
+        let mut active_attempt: Option<(&'static str, u32)> = None;
+        let mut is_post_settle_reapply = false;
 
         if !startup_handled {
             startup_handled = true;
             if cfg.enabled {
-                need_probe = true;
-                need_apply = cfg.apply_on_startup;
+                if cfg.apply_on_startup {
+                    log_info(format!(
+                        "LED khởi động: chờ {:.1}s để PawnIO/HID ổn định rồi quét & áp dụng (tối đa {MAX_RETRY_ATTEMPTS} lần)",
+                        STARTUP_SETTLE_DELAY.as_secs_f32()
+                    ));
+                    retry_state = Some(ProbeRetryState {
+                        reason: "khởi động",
+                        attempt: 0,
+                        apply: true,
+                        next_at: Instant::now() + STARTUP_SETTLE_DELAY,
+                    });
+                } else {
+                    need_probe = true;
+                }
             }
         }
 
@@ -405,13 +483,29 @@ fn run_led_worker(
         if cur_resume_epoch != last_resume_epoch {
             last_resume_epoch = cur_resume_epoch;
             if cfg.enabled && cfg.apply_on_wake {
-                log_info("Phát hiện resume từ Sleep -> chờ 1.5s rồi quét & áp dụng lại LED");
-                if !sleep_interruptible(WAKE_SETTLE_DELAY, &stop_flag) {
-                    break;
-                }
-                need_probe = true;
-                need_apply = true;
+                log_info(format!(
+                    "Phát hiện resume từ Sleep -> chờ {:.1}s rồi quét & áp dụng lại LED (tối đa {MAX_RETRY_ATTEMPTS} lần)",
+                    WAKE_SETTLE_DELAY.as_secs_f32()
+                ));
+                post_settle_reapply_at = None;
+                retry_state = Some(ProbeRetryState {
+                    reason: "resume từ Sleep",
+                    attempt: 0,
+                    apply: true,
+                    next_at: Instant::now() + WAKE_SETTLE_DELAY,
+                });
             }
+        }
+
+        if !cfg.enabled {
+            retry_state = None;
+            post_settle_reapply_at = None;
+        }
+
+        if need_probe {
+            // Explicit user probe supersedes any pending background retry timer.
+            retry_state = None;
+            post_settle_reapply_at = None;
         }
 
         if cfg_dirty {
@@ -432,6 +526,33 @@ fn run_led_worker(
             need_apply = true;
         }
 
+        // Run scheduled startup/wake probe+apply attempt when its timer matures.
+        if cfg.enabled && !need_probe {
+            if let Some(ref st) = retry_state {
+                if Instant::now() >= st.next_at {
+                    let next_attempt = st.attempt + 1;
+                    active_attempt = Some((st.reason, next_attempt));
+                    need_probe = true;
+                    need_apply |= st.apply;
+                }
+            }
+        }
+
+        // One-shot post-settle re-apply so CoolmoonHub ARGB sync never leaves LEDs out of sync.
+        if cfg.enabled && !need_probe && !need_apply {
+            if let Some(reapply_at) = post_settle_reapply_at {
+                if Instant::now() >= reapply_at {
+                    post_settle_reapply_at = None;
+                    if !backends.is_empty() {
+                        need_apply = true;
+                        is_post_settle_reapply = true;
+                    }
+                }
+            }
+        }
+
+        let mut probe_hid_err: Option<String> = None;
+        let mut probe_smbus_err: Option<String> = None;
         if need_probe {
             handle.status.write().probing = true;
             let outcome = {
@@ -440,6 +561,8 @@ fn run_led_worker(
             };
             backends = outcome.backends;
             device_errors = vec![None; backends.len()];
+            probe_hid_err = outcome.hid_error.clone();
+            probe_smbus_err = outcome.smbus_error.clone();
             {
                 let mut st = handle.status.write();
                 st.probing = false;
@@ -451,6 +574,7 @@ fn run_led_worker(
             refresh_device_status(&handle, &backends, &cfg, &device_errors);
         }
 
+        let mut apply_summary: Option<(usize, Option<String>)> = None;
         if need_apply {
             let conflicts = detect_rgb_conflicts();
             handle.status.write().conflict_warning = format_conflict_warning(&conflicts);
@@ -461,12 +585,94 @@ fn run_led_worker(
             };
             {
                 let mut st = handle.status.write();
-                st.last_error = first_err;
+                st.last_error = first_err.clone();
                 if ok_count > 0 {
                     st.apply_count += 1;
                 }
             }
             refresh_device_status(&handle, &backends, &cfg, &device_errors);
+            apply_summary = Some((ok_count, first_err));
+        }
+
+        if let Some((reason, attempt)) = active_attempt {
+            let detected_ids: Vec<&str> = backends.iter().map(|b| b.info().id.as_str()).collect();
+            let missing_ids = collect_missing_configured_devices(&cfg.devices, &detected_ids);
+            let apply_err = apply_summary.as_ref().and_then(|(_, err)| err.as_deref());
+            let should_retry = needs_probe_retry(
+                attempt,
+                MAX_RETRY_ATTEMPTS,
+                &detected_ids,
+                &cfg.devices,
+                probe_hid_err.as_deref(),
+                probe_smbus_err.as_deref(),
+                apply_err,
+            );
+            let ids_label = if detected_ids.is_empty() {
+                "[]".to_string()
+            } else {
+                format!("[{}]", detected_ids.join(", "))
+            };
+            let ok_label = match apply_summary {
+                Some((ok, _)) => format!("đã áp dụng {ok}/{}", backends.len()),
+                None => "chỉ quét (không áp dụng)".to_string(),
+            };
+            let missing_label = if missing_ids.is_empty() {
+                String::new()
+            } else {
+                format!(" | thiếu thiết bị đã lưu: [{}]", missing_ids.join(", "))
+            };
+
+            if should_retry {
+                if let Some(delay) = retry_delay_for_attempt(attempt) {
+                    log_info(format!(
+                        "LED {reason} (lần {attempt}/{MAX_RETRY_ATTEMPTS}): phát hiện {ids_label} | {ok_label}{missing_label} -> thử lại sau {:.0}s",
+                        delay.as_secs_f32()
+                    ));
+                    retry_state = Some(ProbeRetryState {
+                        reason,
+                        attempt,
+                        apply: retry_state.as_ref().is_none_or(|s| s.apply),
+                        next_at: Instant::now() + delay,
+                    });
+                } else {
+                    retry_state = None;
+                }
+            } else {
+                log_info(format!(
+                    "LED {reason} (lần {attempt}/{MAX_RETRY_ATTEMPTS}): hoàn tất | phát hiện {ids_label} | {ok_label}{missing_label}"
+                ));
+                retry_state = None;
+                if coolmoon_argb_sync
+                    && !backends.is_empty()
+                    && apply_summary.is_some_and(|(ok, _)| ok > 0)
+                {
+                    log_info(format!(
+                        "LED {reason}: lên lịch áp dụng lại 1 lần sau {:.0}s để đồng bộ với Hub Coolmoon ARGB",
+                        POST_SETTLE_REAPPLY_DELAY.as_secs_f32()
+                    ));
+                    post_settle_reapply_at = Some(Instant::now() + POST_SETTLE_REAPPLY_DELAY);
+                }
+            }
+        } else if is_post_settle_reapply {
+            if let Some((ok_count, _)) = apply_summary {
+                let detected_ids: Vec<&str> =
+                    backends.iter().map(|b| b.info().id.as_str()).collect();
+                log_info(format!(
+                    "LED hậu đồng bộ CoolmoonHub: đã áp dụng lại {ok_count}/{} thiết bị [{}]",
+                    backends.len(),
+                    detected_ids.join(", ")
+                ));
+            }
+        } else if apply_req {
+            if let Some((ok_count, _)) = apply_summary {
+                let detected_ids: Vec<&str> =
+                    backends.iter().map(|b| b.info().id.as_str()).collect();
+                log_info(format!(
+                    "LED áp dụng thủ công: {ok_count}/{} thiết bị [{}]",
+                    backends.len(),
+                    detected_ids.join(", ")
+                ));
+            }
         }
 
         if !sleep_interruptible(Duration::from_millis(100), &stop_flag) {
@@ -475,4 +681,116 @@ fn run_led_worker(
     }
 
     hb.mark_inactive();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev_cfg(id: &str) -> LedDeviceConfig {
+        LedDeviceConfig {
+            id: id.to_string(),
+            on: true,
+            mode: LedEffectMode::Static,
+            color: LedColor::DEFAULT_RAM,
+            brightness: 100,
+            speed: 50,
+            led_count: None,
+        }
+    }
+
+    #[test]
+    fn startup_retry_helper_detects_missing_devices_errors_and_caps_attempts() {
+        let configured = vec![
+            dev_cfg("hid:colorful:2f4c:1018"),
+            dev_cfg("smbus:p0:0x71"),
+            dev_cfg("smbus:p0:0x73"),
+        ];
+        let all_ids = ["hid:colorful:2f4c:1018", "smbus:p0:0x71", "smbus:p0:0x73"];
+
+        // All configured devices found and zero errors -> no retry.
+        assert!(!needs_probe_retry(
+            1,
+            MAX_RETRY_ATTEMPTS,
+            &all_ids,
+            &configured,
+            None,
+            None,
+            None
+        ));
+
+        // Partial cold-boot probe (missing RAM DIMMs / PawnIO error) -> must retry.
+        let hid_only = ["hid:colorful:2f4c:1018"];
+        assert_eq!(
+            collect_missing_configured_devices(&configured, &hid_only),
+            vec!["smbus:p0:0x71", "smbus:p0:0x73"]
+        );
+        assert!(needs_probe_retry(
+            1,
+            MAX_RETRY_ATTEMPTS,
+            &hid_only,
+            &configured,
+            None,
+            Some("pawnio_open: HRESULT 0x80070002"),
+            None
+        ));
+        assert!(needs_probe_retry(
+            1,
+            MAX_RETRY_ATTEMPTS,
+            &hid_only,
+            &configured,
+            None,
+            None,
+            None
+        ));
+
+        // Errors on HID, apply, or empty device list -> must retry.
+        assert!(needs_probe_retry(
+            2,
+            MAX_RETRY_ATTEMPTS,
+            &all_ids,
+            &configured,
+            Some("hid err"),
+            None,
+            None
+        ));
+        assert!(needs_probe_retry(
+            2,
+            MAX_RETRY_ATTEMPTS,
+            &all_ids,
+            &configured,
+            None,
+            None,
+            Some("write err")
+        ));
+        assert!(needs_probe_retry(
+            1,
+            MAX_RETRY_ATTEMPTS,
+            &[],
+            &[],
+            None,
+            None,
+            None
+        ));
+
+        // Never retry past max_attempts.
+        assert!(!needs_probe_retry(
+            MAX_RETRY_ATTEMPTS,
+            MAX_RETRY_ATTEMPTS,
+            &[],
+            &configured,
+            Some("hid err"),
+            Some("smbus err"),
+            Some("write err")
+        ));
+
+        // Backoff delays are defined for attempts 1..MAX_RETRY_ATTEMPTS.
+        assert_eq!(retry_delay_for_attempt(0), None);
+        assert_eq!(retry_delay_for_attempt(1), Some(Duration::from_secs(2)));
+        assert_eq!(
+            retry_delay_for_attempt(MAX_RETRY_ATTEMPTS - 1),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(retry_delay_for_attempt(MAX_RETRY_ATTEMPTS), None);
+    }
 }

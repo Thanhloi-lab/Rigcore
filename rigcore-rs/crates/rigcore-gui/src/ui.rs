@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -31,7 +32,7 @@ use rigcore_core::led::{
 use rigcore_core::render::compositor::parse_color;
 use rigcore_core::system::pawnio::find_pawnio_module;
 use rigcore_core::system::{
-    is_autostart_enabled, logs_dir, recent_logs, set_autostart_enabled, AppConfig,
+    is_autostart_enabled, log_warn, logs_dir, recent_logs, set_autostart_enabled, AppConfig,
 };
 use rigcore_core::telemetry::cpuid::CpuIdSdk;
 use rigcore_core::telemetry::{TelemetryHub, TelemetrySnapshot};
@@ -60,6 +61,8 @@ const LED_PRESET_SWATCHES: &[(&str, [u8; 3])] = &[
 ];
 
 const LED_FLUSH_THROTTLE: Duration = Duration::from_millis(250);
+const LED_HISTORY_LIMIT: usize = 10;
+const LED_PICKER_SESSION_GAP: Duration = Duration::from_millis(1500);
 
 const TEXT_TYPE_PRESETS: &[(&str, &str)] = &[
     ("CPUTemp", "Nhiệt độ CPU (°C)"),
@@ -131,6 +134,9 @@ pub struct RigCoreApp {
     last_calibration_active: bool,
     led_dirty_pending: bool,
     led_last_flush: std::time::Instant,
+    led_color_history: HashMap<String, Vec<LedColor>>,
+    led_picker_session: HashMap<String, std::time::Instant>,
+    led_hex_buffers: HashMap<String, String>,
     autostart_cached: bool,
     status_toast: Option<(String, std::time::Instant)>,
 }
@@ -186,6 +192,9 @@ impl RigCoreApp {
             last_calibration_active: false,
             led_dirty_pending: false,
             led_last_flush: std::time::Instant::now(),
+            led_color_history: HashMap::new(),
+            led_picker_session: HashMap::new(),
+            led_hex_buffers: HashMap::new(),
             autostart_cached: is_autostart_enabled(),
             status_toast: None,
         }
@@ -203,6 +212,10 @@ impl RigCoreApp {
     /// Hide to Tray cleanly by destroying the `eframe` window (`run_and_return: true`),
     /// returning control to the 0%-CPU native Win32 `GetMessageW` daemon loop in `main()`.
     fn close_window_to_tray(&mut self, ctx: &egui::Context) {
+        if self.led_dirty_pending {
+            let led_handle = self.device_manager.led_control();
+            self.flush_led_config(&led_handle);
+        }
         self.device_manager.set_all_previews_wanted(false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -210,6 +223,10 @@ impl RigCoreApp {
     /// Returns `true` if a quit command is actively closing the window.
     fn handle_tray_events(&mut self, ctx: &egui::Context) -> bool {
         if self.tray_bridge.quit_requested.load(Ordering::SeqCst) {
+            if self.led_dirty_pending {
+                let led_handle = self.device_manager.led_control();
+                self.flush_led_config(&led_handle);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return true;
         }
@@ -249,8 +266,8 @@ impl eframe::App for RigCoreApp {
         } else {
             self.device_manager.set_all_previews_wanted(false);
             if (self.active_tab == ActiveTab::FanControl && fan_status.calibration.active)
-                || (self.active_tab == ActiveTab::LedRgb
-                    && (led_status.probing || self.led_dirty_pending))
+                || self.led_dirty_pending
+                || (self.active_tab == ActiveTab::LedRgb && led_status.probing)
             {
                 ctx.request_repaint_after(Duration::from_millis(120));
             } else {
@@ -266,7 +283,10 @@ impl eframe::App for RigCoreApp {
         }
         self.last_calibration_active = fan_status.calibration.active;
 
-        if self.active_tab != ActiveTab::LedRgb && self.led_dirty_pending {
+        if self.led_dirty_pending
+            && (self.active_tab != ActiveTab::LedRgb
+                || self.led_last_flush.elapsed() >= LED_FLUSH_THROTTLE)
+        {
             self.flush_led_config(&led_handle);
         }
 
@@ -2429,7 +2449,9 @@ impl RigCoreApp {
     }
 
     fn flush_led_config(&mut self, led_handle: &LedControlHandle) {
-        let _ = self.config.read().save();
+        if let Err(e) = self.config.read().save() {
+            log_warn(format!("Không thể lưu cấu hình LED vào config.json: {e}"));
+        }
         led_handle.notify_config_changed();
         self.led_dirty_pending = false;
         self.led_last_flush = std::time::Instant::now();
@@ -2442,6 +2464,10 @@ impl RigCoreApp {
         led_status: &LedLiveStatus,
     ) {
         let mut led_cfg = self.config.read().led_control.clone();
+        let saved_presets_snapshot = led_cfg.custom_presets.clone();
+        let mut preset_to_add: Option<LedColor> = None;
+        let mut preset_to_remove: Option<LedColor> = None;
+        let mut toast_msg: Option<String> = None;
         let mut mem_dirty = false;
         let mut commit_now = false;
         let mut edit_live = false;
@@ -2595,6 +2621,16 @@ impl RigCoreApp {
                         );
                     });
                     ui.add_space(6.0);
+                    let target_key = "global".to_string();
+                    let history = self
+                        .led_color_history
+                        .entry(target_key.clone())
+                        .or_default();
+                    let hex_buf = self
+                        .led_hex_buffers
+                        .entry(target_key.clone())
+                        .or_insert_with(|| led_cfg.global_color.to_hex());
+                    let picker_last = self.led_picker_session.get(&target_key).copied();
                     let ev = render_led_color_controls(
                         ui,
                         "led_global",
@@ -2604,7 +2640,22 @@ impl RigCoreApp {
                         LED_EFFECT_MODES,
                         &mut led_cfg.global_color,
                         &mut led_cfg.global_brightness,
+                        &saved_presets_snapshot,
+                        history,
+                        hex_buf,
+                        picker_last,
                     );
+                    if let Some(ts) = ev.new_picker_session {
+                        self.led_picker_session.insert(target_key.clone(), ts);
+                    } else if ev.clear_picker_session {
+                        self.led_picker_session.remove(&target_key);
+                    }
+                    if let Some(c) = ev.add_custom_preset {
+                        preset_to_add = Some(c);
+                    }
+                    if let Some(c) = ev.remove_custom_preset {
+                        preset_to_remove = Some(c);
+                    }
                     if ev.changed {
                         mem_dirty = true;
                     }
@@ -2761,6 +2812,16 @@ impl RigCoreApp {
                             } else {
                                 dev.supported_modes.as_slice()
                             };
+                            let target_key = dev.id.clone();
+                            let history = self
+                                .led_color_history
+                                .entry(target_key.clone())
+                                .or_default();
+                            let hex_buf = self
+                                .led_hex_buffers
+                                .entry(target_key.clone())
+                                .or_insert_with(|| display_cfg.color.to_hex());
+                            let picker_last = self.led_picker_session.get(&target_key).copied();
                             let ev = render_led_color_controls(
                                 ui,
                                 &format!("led_dev_{}", dev.id),
@@ -2770,18 +2831,35 @@ impl RigCoreApp {
                                 supported_modes,
                                 &mut display_cfg.color,
                                 &mut display_cfg.brightness,
+                                &saved_presets_snapshot,
+                                history,
+                                hex_buf,
+                                picker_last,
                             );
-                            if ev.changed && !led_cfg.sync_all {
-                                stored_cfg.on = display_cfg.on;
-                                stored_cfg.mode = display_cfg.mode;
-                                stored_cfg.color = display_cfg.color;
-                                stored_cfg.brightness = display_cfg.brightness;
-                                upsert_needed = true;
-                                mem_dirty = true;
+                            if !led_cfg.sync_all {
+                                if let Some(ts) = ev.new_picker_session {
+                                    self.led_picker_session.insert(target_key.clone(), ts);
+                                } else if ev.clear_picker_session {
+                                    self.led_picker_session.remove(&target_key);
+                                }
+                                if let Some(c) = ev.add_custom_preset {
+                                    preset_to_add = Some(c);
+                                }
+                                if let Some(c) = ev.remove_custom_preset {
+                                    preset_to_remove = Some(c);
+                                }
+                                if ev.changed {
+                                    stored_cfg.on = display_cfg.on;
+                                    stored_cfg.mode = display_cfg.mode;
+                                    stored_cfg.color = display_cfg.color;
+                                    stored_cfg.brightness = display_cfg.brightness;
+                                    upsert_needed = true;
+                                    mem_dirty = true;
+                                }
+                                edit_live |= ev.edit_live;
+                                commit_now |= ev.commit_now;
+                                released_edit |= ev.released;
                             }
-                            edit_live |= ev.edit_live;
-                            commit_now |= ev.commit_now;
-                            released_edit |= ev.released;
 
                             if dev.role == LedDeviceRole::Motherboard {
                                 ui.add_space(4.0);
@@ -2816,6 +2894,26 @@ impl RigCoreApp {
                     ui.add_space(6.0);
                 }
             });
+
+        if let Some(color) = preset_to_add {
+            if led_cfg.add_custom_preset(color) {
+                mem_dirty = true;
+                commit_now = true;
+                toast_msg = Some(format!("Đã lưu màu {} vào danh sách Màu đã lưu", color.to_hex()));
+            } else {
+                toast_msg = Some(format!("Màu {} đã có trong danh sách Màu đã lưu", color.to_hex()));
+            }
+        }
+        if let Some(color) = preset_to_remove {
+            if led_cfg.remove_custom_preset(color) {
+                mem_dirty = true;
+                commit_now = true;
+                toast_msg = Some(format!("Đã xóa màu {} khỏi Màu đã lưu", color.to_hex()));
+            }
+        }
+        if let Some(msg) = toast_msg {
+            self.set_toast(msg);
+        }
 
         if mem_dirty {
             self.config.write().led_control = led_cfg;
@@ -3239,6 +3337,19 @@ struct LedEditEvents {
     edit_live: bool,
     commit_now: bool,
     released: bool,
+    add_custom_preset: Option<LedColor>,
+    remove_custom_preset: Option<LedColor>,
+    new_picker_session: Option<std::time::Instant>,
+    clear_picker_session: bool,
+}
+
+fn push_led_history(history: &mut Vec<LedColor>, color: LedColor) {
+    history.retain(|&c| c != color);
+    history.push(color);
+    if history.len() > LED_HISTORY_LIMIT {
+        let excess = history.len() - LED_HISTORY_LIMIT;
+        history.drain(0..excess);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3251,8 +3362,13 @@ fn render_led_color_controls(
     supported_modes: &[LedEffectMode],
     color: &mut LedColor,
     brightness: &mut u8,
+    custom_presets: &[LedColor],
+    history: &mut Vec<LedColor>,
+    hex_buf: &mut String,
+    picker_session_last: Option<std::time::Instant>,
 ) -> LedEditEvents {
     let mut ev = LedEditEvents::default();
+    let hex_id = ui.make_persistent_id(format!("{id_prefix}_hex"));
 
     ui.add_enabled_ui(enabled_ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -3283,14 +3399,97 @@ fn render_led_color_controls(
             let mut rgb = [color.r, color.g, color.b];
             let color_resp = ui.color_edit_button_srgb(&mut rgb);
             if color_resp.changed() {
-                *color = LedColor::new(rgb[0], rgb[1], rgb[2]);
-                ev.changed = true;
-                ev.edit_live = true;
+                let next = LedColor::new(rgb[0], rgb[1], rgb[2]);
+                if next != *color {
+                    let now = std::time::Instant::now();
+                    let in_active_session = picker_session_last
+                        .is_some_and(|ts| now.duration_since(ts) <= LED_PICKER_SESSION_GAP);
+                    if !in_active_session {
+                        push_led_history(history, *color);
+                    }
+                    ev.new_picker_session = Some(now);
+                    *color = next;
+                    *hex_buf = color.to_hex();
+                    ev.changed = true;
+                    ev.edit_live = true;
+                }
             }
             if color_resp.drag_stopped() || color_resp.lost_focus() {
                 ev.released = true;
+                ev.clear_picker_session = true;
             }
-            ui.label(egui::RichText::new(color.to_hex()).monospace());
+
+            let hex_resp = ui.add(
+                egui::TextEdit::singleline(hex_buf)
+                    .id(hex_id)
+                    .desired_width(72.0)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("#RRGGBB"),
+            );
+            if hex_resp.has_focus() {
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(parsed) = LedColor::from_hex(hex_buf) {
+                        if parsed != *color {
+                            push_led_history(history, *color);
+                            *color = parsed;
+                            ev.changed = true;
+                            ev.commit_now = true;
+                            ev.clear_picker_session = true;
+                        }
+                        *hex_buf = color.to_hex();
+                    } else {
+                        *hex_buf = color.to_hex();
+                    }
+                    hex_resp.surrender_focus();
+                }
+            } else if hex_resp.lost_focus() {
+                if let Some(parsed) = LedColor::from_hex(hex_buf) {
+                    if parsed != *color {
+                        push_led_history(history, *color);
+                        *color = parsed;
+                        ev.changed = true;
+                        ev.commit_now = true;
+                        ev.clear_picker_session = true;
+                    }
+                }
+                *hex_buf = color.to_hex();
+            } else {
+                let cur_hex = color.to_hex();
+                if *hex_buf != cur_hex {
+                    *hex_buf = cur_hex;
+                }
+            }
+
+            if ui
+                .button("+ Lưu màu")
+                .on_hover_text(format!("Lưu màu {} vào danh sách Màu đã lưu", color.to_hex()))
+                .clicked()
+            {
+                ev.add_custom_preset = Some(*color);
+            }
+
+            let can_undo = !history.is_empty();
+            let undo_tip = match history.last() {
+                Some(prev) => format!(
+                    "Quay lại màu trước: {} (còn {} bước)",
+                    prev.to_hex(),
+                    history.len()
+                ),
+                None => "Chưa có màu trước đó".to_string(),
+            };
+            if ui
+                .add_enabled(can_undo, egui::Button::new("↩ Quay lại"))
+                .on_hover_text(undo_tip)
+                .clicked()
+            {
+                if let Some(prev) = history.pop() {
+                    *color = prev;
+                    *hex_buf = prev.to_hex();
+                    ev.changed = true;
+                    ev.commit_now = true;
+                    ev.clear_picker_session = true;
+                }
+            }
         });
 
         ui.add_space(4.0);
@@ -3313,9 +3512,66 @@ fn render_led_color_controls(
                     .on_hover_text(format!("{name} ({})", target.to_hex()))
                     .clicked()
                 {
-                    *color = target;
-                    ev.changed = true;
-                    ev.commit_now = true;
+                    if target != *color {
+                        push_led_history(history, *color);
+                        *color = target;
+                        *hex_buf = target.to_hex();
+                        ev.changed = true;
+                        ev.commit_now = true;
+                        ev.clear_picker_session = true;
+                    }
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Màu đã lưu:");
+            if custom_presets.is_empty() {
+                ui.small(
+                    egui::RichText::new("Chưa có — bấm \"+ Lưu màu\" để ghim màu hay dùng")
+                        .color(egui::Color32::GRAY),
+                );
+            } else {
+                for &saved in custom_presets {
+                    let is_selected = *color == saved;
+                    let stroke = if is_selected {
+                        egui::Stroke::new(2.0_f32, egui::Color32::WHITE)
+                    } else {
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(95, 100, 115))
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        let swatch = egui::Button::new("")
+                            .fill(egui::Color32::from_rgb(saved.r, saved.g, saved.b))
+                            .stroke(stroke)
+                            .min_size(egui::vec2(22.0, 20.0));
+                        let resp = ui.add(swatch).on_hover_text(format!(
+                            "Màu đã lưu {} (chuột trái: áp dụng, chuột phải: xóa)",
+                            saved.to_hex()
+                        ));
+                        if resp.clicked() && saved != *color {
+                            push_led_history(history, *color);
+                            *color = saved;
+                            *hex_buf = saved.to_hex();
+                            ev.changed = true;
+                            ev.commit_now = true;
+                            ev.clear_picker_session = true;
+                        }
+                        if resp.secondary_clicked() {
+                            ev.remove_custom_preset = Some(saved);
+                        }
+                        let del_btn = egui::Button::new(egui::RichText::new("×").size(11.0))
+                            .min_size(egui::vec2(14.0, 20.0))
+                            .frame(false);
+                        if ui
+                            .add(del_btn)
+                            .on_hover_text(format!("Xóa màu đã lưu {}", saved.to_hex()))
+                            .clicked()
+                        {
+                            ev.remove_custom_preset = Some(saved);
+                        }
+                    });
                 }
             }
         });
